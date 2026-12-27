@@ -55,7 +55,15 @@ class FourWorkers(unittest.TestCase):
         self.assertEqual(len(sessions), 4)
 
     def test_timing_is_split(self):
-        timing = self.simulate()["live"]["timing"]
+        clock = self.clock
+
+        class SlowStart(gp.SyntheticSite):
+            def get(self, path):
+                clock.sleep(2)
+                return super().get(path)
+
+        run = self.simulate(sites={"plan": SlowStart(SHA)})
+        timing = run["live"]["timing"]
         self.assertAlmostEqual(
             timing["startup_s"] + timing["plan_to_live_s"], timing["full_s"], 2
         )
@@ -82,7 +90,7 @@ class FourWorkers(unittest.TestCase):
 
         run = self.simulate(sites={"courses": Dearer(SHA)})
         self.assertEqual(run["courses"]["result"], "HOLD")
-        self.assertIn("$29 AUD", run["courses"]["reason"])
+        self.assertIn("conflicting amount $39", run["courses"]["reason"])
         self.assertEqual(run["live"]["result"], "HOLD")
         self.assertEqual(sum(t.endswith("HOLD") for t in self.titles()), 1)
 
@@ -131,11 +139,53 @@ class FourWorkers(unittest.TestCase):
         self.assertEqual(results(run), ALL_PASS, run)
         self.assertEqual(len(self.board.comments), 9)
 
-    def test_failed_post_is_retried(self):
-        with self.flaky("post", 1):
-            run = self.simulate()
-        self.assertEqual(results(run), ALL_PASS, run)
-        self.assertEqual(len(self.board.comments), 9)
+    def passes_sent(self, sent):
+        titles = [body.split("\n")[0] for body in sent]
+        return [title for title in titles if title.endswith("PASS")]
+
+    def test_failed_post_is_never_repeated(self):
+        sent = []
+
+        def post(body):
+            sent.append(body)
+            raise gp.TransportError("injected")
+
+        with mock.patch.object(self.board, "post", post):
+            result = self.worker(timeout=60).run()
+        self.assertEqual(result["result"], "HOLD")
+        self.assertIn("could not confirm", result["reason"])
+        self.assertEqual(self.passes_sent(sent), [RUN + " READY PLAN PASS"])
+
+    def test_lost_reply_then_stale_reads(self):
+        """The post lands, its reply is lost, and reads lag behind."""
+        for lag, outcome in ((3, "PASS"), (10**6, "HOLD")):
+            with self.subTest(lag=lag):
+                self.board.comments.clear()
+                sent, stale = [], [lag]
+                real_post, real_list = self.board.post, self.board.list
+
+                def post(body):
+                    sent.append(body)
+                    real_post(body)
+                    raise gp.TransportError("reply lost")
+
+                def lagging():
+                    stale[0] -= bool(sent)
+                    return real_list() if stale[0] < 0 else []
+
+                worker = self.worker(timeout=60)
+                worker.start, worker.deadline = self.clock.time(), float("inf")
+                with (
+                    mock.patch.object(self.board, "post", post),
+                    mock.patch.object(self.board, "list", lagging),
+                ):
+                    try:
+                        worker.step("READY PLAN")
+                        result = "PASS"
+                    except gp.Hold:
+                        result = "HOLD"
+                self.assertEqual(result, outcome)
+                self.assertEqual(len(self.passes_sent(sent)), 1)
 
     def test_failed_read_is_retried(self):
         with self.flaky("list", 2):
@@ -290,6 +340,41 @@ class Receipts(unittest.TestCase):
         self.change("READY PLAN", started=old, finished=old)
         self.holds("stale evidence")
 
+    def test_old_start_with_fresh_finish(self):
+        # Only the start is old, so the finish alone looks fresh.
+        for stage, age in (("READY PLAN", 86400), ("READY LIVE", 300)):
+            with self.subTest(stage):
+                self.setUp()
+                self.change(stage, started=gp.iso(self.now - age))
+                self.holds("implausibly long")
+
+    def test_long_gated_stage(self):
+        # Every gate is met, but the check claims to have run for ten minutes.
+        for comment in self.comments:
+            if comment["id"] <= self.comment("GOAL")["id"]:
+                receipt = gp.parse(comment["body"])
+                for field in ("started", "finished"):
+                    receipt[field] = gp.iso(gp.seconds(receipt[field]) - 600)
+                stamp = gp.iso(gp.seconds(comment["created_at"]) - 600)
+                comment.update(created_at=stamp, updated_at=stamp)
+                comment["body"] = gp.render(receipt)
+        self.change("COURSES", started=gp.iso(self.now - 590))
+        self.holds("COURSES .* implausibly long")
+
+    def test_timing_is_never_negative(self):
+        # Worker clocks run ahead of GitHub, inside the allowed skew.
+        plan = gp.seconds(self.comment("PLAN")["created_at"])
+        ahead = gp.iso(plan + 3)
+        for stage in gp.READY.values():
+            comment = self.comment(stage)
+            comment["created_at"] = comment["updated_at"] = gp.iso(plan)
+            self.change(stage, started=ahead, finished=ahead)
+        timing = gp.timing(self.check())
+        self.assertIsNone(timing["startup_s"])
+        self.assertIsNone(timing["full_s"])
+        self.assertGreaterEqual(timing["plan_to_live_s"], 0)
+        self.assertGreaterEqual(min(timing["worker_ready_s"].values()), 0)
+
     def test_evidence_gathered_before_gate(self):
         self.change("GOAL", started=gp.iso(self.now - 100))
         self.holds("started before PLAN")
@@ -301,9 +386,13 @@ class Receipts(unittest.TestCase):
 
     def test_wrong_page_evidence(self):
         evidence = gp.parse(self.comment("COURSES")["body"])["evidence"]
-        evidence["pages"][COURSE]["price"] = "$39 AUD"
-        self.change("COURSES", evidence=evidence)
-        self.holds("matching page evidence")
+        for change in ({"price": "$39 AUD"}, {"amounts": ["$29", "$39"]}):
+            with self.subTest(change):
+                self.setUp()
+                bad = copy.deepcopy(evidence)
+                bad["pages"][COURSE].update(change)
+                self.change("COURSES", evidence=bad)
+                self.holds("matching page evidence")
 
     def test_free_text_and_extra_text(self):
         for body in (RUN + " PLAN PASS\n\nlooks fine", None):
@@ -334,9 +423,44 @@ class Markup(unittest.TestCase):
             with self.subTest(body):
                 self.assertEqual(self.page(body)["price"], "$29 AUD")
 
-    def test_competing_price_is_recorded(self):
-        seen = self.page("$29 AUD or $1,795.00 / year")
-        self.assertEqual(seen["amounts"], ["$1,795.00", "$29"])
+    def test_membership_option_is_allowed_on_courses(self):
+        for option in ("$795/yr", "$795 / year", "$795 AUD / year", "$<b>795</b>/yr"):
+            with self.subTest(option):
+                seen = self.page(f"<p>$29 AUD</p><p>{option} membership</p><p>$29</p>")
+                self.assertEqual(seen["amounts"], ["$29", "$795"])
+
+    def test_conflicting_amounts(self):
+        for body in (
+            "$39 AUD",
+            "$1,795.00 / year",
+            "$29.50",
+            "$795 AUD",
+            "$795 / month",
+            "$795 / yearly",
+            "$29 / month",
+            "$29 AUD per month",
+        ):
+            with self.subTest(body), self.assertRaisesRegex(gp.Hold, "conflicting"):
+                self.page(f"<p>$29 AUD</p><p>{body}</p>")
+        for body in ("$695 / year", "$29 AUD", "$795 / month"):
+            with self.subTest(body), self.assertRaisesRegex(gp.Hold, "conflicting"):
+                self.page(f"<p>$795 / year</p><p>{body}</p>", "/membership/enrol")
+
+    def test_price_suffix(self):
+        for path, good, bad in (
+            (COURSE, ("$29 AUD", "$29 AUD.", "$29 AUD, GST included"), "$29 AUD"),
+            (
+                "/membership/enrol",
+                ("$795 / year", "$795/year", "Start \u2014 $795 / year."),
+                "$795 / year",
+            ),
+        ):
+            for body in good:
+                with self.subTest(body):
+                    self.page(body, path)
+            for suffix in ("IT", "ly", "s", "1", "_x", "-long", " / month", " per day"):
+                with self.subTest(bad + suffix), self.assertRaises(gp.Hold):
+                    self.page(bad + suffix, path)
 
     def test_price_must_be_visible_and_exact(self):
         for body in (

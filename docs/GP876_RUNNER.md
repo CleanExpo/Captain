@@ -38,19 +38,20 @@ After a HOLD, fix the cause and use a new run ID. A stopped worker cannot resume
 | Identity | Wrong run, revision, criteria, role or session, or two roles sharing a session |
 | Order | Wrong predecessor IDs, or evidence gathered before its gate was posted |
 | Production | Not healthy production at the exact revision, before or after the pages |
-| Pages | Any status except 200, a redirect, a timeout, or a heading, link or price that differs from the visible markup |
+| Pages | Any status except 200, a redirect, a timeout, a heading, link or price that differs from the visible markup, or another visible amount that conflicts |
+| Times | A check that claims to have taken over 120 seconds, or times out of order |
 | Transport | Three failed reads in a row, or a receipt that cannot be confirmed |
 
-Site requests get one attempt. A failed post is retried up to three times, and the worker looks for its earlier receipt before each retry.
+Site requests get one attempt. Each stage receipt is also posted once only. If the reply is lost, the worker looks for the receipt up to five times and never posts it again. If it cannot find it, it makes one attempt to post a separate `HOLD` notice so the others stop.
 
 ## Timing
 
-The `live` worker prints three figures. `startup_s` runs from the first worker starting to `PLAN` being posted. `plan_to_live_s` runs from `PLAN` to `LIVE`. `full_s` is their sum. Opening the shells is not measured. There is no serial baseline, so these figures cannot support a speed-up claim, including 10x.
+The `live` worker prints three figures. `startup_s` runs from the first worker starting to `PLAN` being posted. `plan_to_live_s` runs from `PLAN` to `LIVE`. `full_s` is their sum. Startup compares worker clocks with GitHub's, so it is accurate to about 5 seconds. If the clocks disagree enough to make it negative, `startup_s` and `full_s` are null. Opening the shells is not measured. There is no serial baseline, so these figures cannot support a speed-up claim, including 10x.
 
 ## Limits
 
 - Expected headings, link and prices come from the GP876-R3 receipts. They are not an approved price list. Update `PAGES` in the script when they change.
 - The health field names also come from those receipts. A different shape is a HOLD.
 - Pages are read as server HTML. Elements hidden by a CSS class still count as visible. No browser, checkout or enrolment is tested.
-- A course page passes if it shows the expected price anywhere visible. Every amount seen is kept in the receipt for review.
+- A course page may show its own price and the `$795` yearly membership option (`/yr` or `/year`). Any other visible dollar amount is a HOLD, so a new related-course price or discount would stop the run. Every amount seen is kept in the receipt.
 - All shells post through one GitHub account, so a receipt's session is a claim, not proof. The runner catches mistakes, not a dishonest holder of that account.
