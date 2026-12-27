@@ -21,7 +21,8 @@ def results(run):
     return {role: result["result"] for role, result in run.items()}
 
 
-ALL_PASS = dict.fromkeys(gp.WORKERS, "PASS")
+# A worker cannot see what is posted after it exits, so its pass is provisional.
+ALL_PASS = dict.fromkeys(gp.WORKERS, "PROVISIONAL PASS")
 
 
 class FourWorkers(unittest.TestCase):
@@ -220,6 +221,12 @@ class FourWorkers(unittest.TestCase):
             role, RUN, SHA, SESSION, self.board, site, self.clock, **limits
         )
 
+    def test_manual_hold_stops_workers_without_another_post(self):
+        self.board.post("**GP876-SIM LIVE HOLD**\n\nStopped by the owner.")
+        run = self.simulate()
+        self.assertEqual(set(results(run).values()), {"HOLD"})
+        self.assertEqual(len(self.board.comments), 1)
+
     def test_missing_worker_times_out(self):
         result = self.worker().run()
         self.assertEqual(result["result"], "HOLD")
@@ -383,6 +390,119 @@ class Receipts(unittest.TestCase):
         body = gp.render({**gp.parse(self.comment("LIVE")["body"]), "status": "HOLD"})
         self.comments.append({**self.comment("LIVE"), "id": 9999, "body": body})
         self.holds("LIVE reported HOLD")
+
+    def test_manual_hold(self):
+        for body in (
+            f"{RUN}: HOLD",
+            f"**{RUN} LIVE HOLD**",
+            f"**{RUN}**: HOLD. Price looks wrong.",
+            f"## {RUN} COURSES: HOLD",
+            f"{RUN} HOLD",
+            f"{RUN} \u2014 hold",
+            f"\n> {RUN} READY PATH HOLD",
+            f"Update from the owner\n\n- **{RUN}: HOLD**",
+        ):
+            with self.subTest(body):
+                self.setUp()
+                self.comments.append({**self.comments[0], "id": 9999, "body": body})
+                self.holds("manual HOLD in comment 9999")
+
+    def test_other_runs_do_not_hold_this_one(self):
+        for body in (
+            f"{RUN}2: HOLD",
+            f"**{RUN}-B LIVE HOLD**",
+            f"{RUN}-HOLD LIVE PASS",
+            "GP876-R3 HOLD",
+            f"X{RUN}: HOLD",
+            f"GP876-R3: HOLD, unlike {RUN}",
+        ):
+            with self.subTest(body):
+                self.setUp()
+                self.comments.append({**self.comments[0], "id": 9999, "body": body})
+                self.check()
+
+    def test_unreadable_comment_for_this_run(self):
+        for body in (f"{RUN}: all good", f"**{RUN} LIVE PASS**"):
+            with self.subTest(body):
+                self.setUp()
+                self.comments.append({**self.comments[0], "id": 9999, "body": body})
+                self.holds("malformed")
+
+    def verify(self, *extra, sha=SHA, fail=0, now=None):
+        """Run the real command over a fake gh and record what it asks for."""
+        self.calls, failures = [], [fail]
+
+        def gh(args, **kwargs):
+            self.calls.append((args, kwargs["input"]))
+            if args[-1] == gp.REPO:
+                reply = {"private": True}
+            elif failures[0]:
+                failures[0] -= 1
+                return subprocess.CompletedProcess(args, 1, "", "HTTP 502")
+            else:
+                reply = [{**c, "user": {"login": c["author"]}} for c in self.comments]
+            return subprocess.CompletedProcess(args, 0, json.dumps(reply), "")
+
+        out = io.StringIO()
+        with (
+            mock.patch("subprocess.run", gh),
+            mock.patch("socket.create_connection", side_effect=AssertionError),
+            mock.patch.object(gp.Clock, "time", lambda: now or self.now),
+            mock.patch.object(gp.Clock, "sleep", lambda duration: None),
+            contextlib.redirect_stdout(out),
+        ):
+            code = gp.main(["--verify-run", RUN, "--sha", sha, *extra], {})
+        for args, sent in self.calls:
+            self.assertEqual((len(args), args[:2], sent), (3, ["gh", "api"], None))
+        return code, json.loads(out.getvalue())
+
+    def test_final_pass(self):
+        code, output = self.verify()
+        self.assertEqual((code, output["result"]), (0, "FINAL PASS"), output)
+        self.assertEqual(set(output["receipts"]), set(gp.NEEDS))
+        self.assertIn("plan_to_live_s", output["timing"])
+
+    def test_final_check_catches_late_duplicates(self):
+        for stage in gp.NEEDS:
+            with self.subTest(stage):
+                self.setUp()
+                self.comments.append({**self.comment(stage), "id": 9999})
+                code, output = self.verify()
+                self.assertEqual((code, output["result"]), (1, "HOLD"))
+                self.assertIn("duplicated in comment 9999", output["reason"])
+
+    def test_final_check_needs_every_stage(self):
+        for stage in gp.NEEDS:
+            with self.subTest(stage):
+                self.setUp()
+                self.comments.remove(self.comment(stage))
+                code, output = self.verify()
+                self.assertEqual((code, output["result"]), (1, "HOLD"))
+                self.assertIn(stage, output["reason"])
+        self.comments.clear()
+        self.assertEqual(self.verify()[0], 1)
+
+    def test_final_check_rejects_late_hold_edit_age_and_revision(self):
+        late = {**self.comments[0], "id": 9999, "body": f"{RUN}: HOLD"}
+        self.comments.append(late)
+        self.assertIn("manual HOLD", self.verify()[1]["reason"])
+        self.setUp()
+        self.comment("LIVE")["updated_at"] = "2099-01-01T00:00:00Z"
+        self.assertIn("edited", self.verify()[1]["reason"])
+        self.setUp()
+        self.assertIn("wrong sha", self.verify(sha="b" * 40)[1]["reason"])
+        old = self.verify(now=self.now + gp.MAX_AGE + 60)
+        self.assertIn("stale", old[1]["reason"])
+
+    def test_final_check_reads_are_bounded(self):
+        self.assertEqual(self.verify(fail=2)[0], 0)
+        code, output = self.verify(fail=99)
+        self.assertEqual((code, output["result"]), (1, "HOLD"))
+        self.assertEqual(len(self.calls), 1 + gp.READ_ATTEMPTS)
+
+    def test_receipts_say_provisional(self):
+        for comment in self.comments:
+            self.assertIn("Provisional", comment["body"].split("```")[0])
 
     def test_wrong_page_evidence(self):
         evidence = gp.parse(self.comment("COURSES")["body"])["evidence"]
@@ -684,6 +804,7 @@ class CommandLine(unittest.TestCase):
     def test_default_is_simulation(self):
         code, output = self.main()
         self.assertEqual((code, output["mode"][:10]), (0, "simulation"))
+        self.assertEqual(output["final"]["result"], "FINAL PASS")
 
     def test_worker_is_offline_without_opt_in(self):
         code, output = self.main(*self.ARGS, "--session", SESSION)
@@ -708,6 +829,17 @@ class CommandLine(unittest.TestCase):
         ):
             with self.subTest(extra), self.assertRaises(SystemExit):
                 self.main(*self.ARGS, *extra)
+
+    def test_verify_needs_run_and_revision_only(self):
+        for args in (
+            ["--verify-run", "GP876-T1"],
+            ["--sha", SHA],
+            ["--verify-run", "bad id", "--sha", SHA],
+            ["--verify-run", "GP876-T1", "--sha", SHA, *self.ARGS, "--session", SESSION],
+            ["--verify-run", "GP876-T1", "--sha", SHA, "simulate"],
+        ):
+            with self.subTest(args), self.assertRaises(SystemExit):
+                self.main(*args)
 
     def test_live_worker_uses_injected_edges(self):
         clock = gp.FastClock()

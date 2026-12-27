@@ -1,6 +1,6 @@
 # GP876 cloud runner
 
-Four cloud shells that are already open check the same CARSI build and leave receipts on private issue 1. The run passes only when `LIVE` passes and no receipt says `HOLD`. A pass covers seven public pages at that moment. It does not approve a release.
+Four cloud shells that are already open check the same CARSI build and leave receipts on private issue 1. Each worker's pass is provisional, including `LIVE`, because a worker cannot see a duplicate or HOLD posted after it exits. The run passes only when the final `--verify-run` check says `FINAL PASS`. That covers seven public pages at that moment. It does not approve a release.
 
 ```mermaid
 flowchart LR
@@ -9,6 +9,7 @@ flowchart LR
  G --> C[COURSES: five courses]
  A --> L[LIVE: rechecks all seven pages]
  C --> L
+ L --> V[Final read-only check after all workers exit]
 ```
 
 ## Try it offline
@@ -26,7 +27,17 @@ python3 -B scripts/gp876_runner.py worker --role courses --run GP876-R4 --sha <r
 python3 -B scripts/gp876_runner.py worker --role live    --run GP876-R4 --sha <revision> --live-report
 ```
 
-Without `--live-report` a worker prints what it would do and sends nothing. The session URL comes from the shell. Pass `--session` only where the shell does not provide it. `--timeout` (default 900 seconds) limits the whole worker and `--poll` (default 5) sets the gap between reads. Exit 0 is a pass and exit 1 is a HOLD.
+Without `--live-report` a worker prints what it would do and sends nothing. The session URL comes from the shell. Pass `--session` only where the shell does not provide it. `--timeout` (default 900 seconds) limits the whole worker and `--poll` (default 5) sets the gap between reads. Exit 0 is a provisional pass and exit 1 is a HOLD.
+
+When all four workers have exited, run the final check once from any one shell:
+
+```
+python3 -B scripts/gp876_runner.py --verify-run GP876-R4 --sha <revision>
+```
+
+It rereads issue 1 and never posts or contacts carsi.com.au. It needs all nine receipts, unedited and in order, with no duplicate or HOLD. Run it within 30 minutes of the first `READY` receipt, or the run is stale. `FINAL PASS` describes issue 1 at that moment. Check again if a worker was still running or anything else was posted.
+
+To stop a run by hand, comment `GP876-R4: HOLD` or `**GP876-R4 LIVE HOLD**` on issue 1. The run ID must match exactly, so a HOLD for `GP876-R40` or `GP876-R4-B` does not affect `GP876-R4`.
 
 After a HOLD, fix the cause and use a new run ID. A stopped worker cannot resume. Do not start other comments with the run ID, because the runner treats them as damaged receipts.
 
@@ -44,9 +55,13 @@ After a HOLD, fix the cause and use a new run ID. A stopped worker cannot resume
 
 Site requests get one attempt. Each stage receipt is also posted once only. If the reply is lost, the worker looks for the receipt up to five times and never posts it again. If it cannot find it, it makes one attempt to post a separate `HOLD` notice so the others stop.
 
+## Clock tolerance
+
+A worker or verifier clock may differ from GitHub's by up to 5 seconds. A receipt may therefore claim to finish up to 5 seconds after GitHub recorded it, and a stage may claim to start up to 5 seconds before its gate was posted. Beyond that it is a HOLD. Within that window the runner cannot prove that evidence came after the gate. Comment IDs and predecessor IDs have no tolerance.
+
 ## Timing
 
-The `live` worker prints three figures. `startup_s` runs from the first worker starting to `PLAN` being posted. `plan_to_live_s` runs from `PLAN` to `LIVE`. `full_s` is their sum. Startup compares worker clocks with GitHub's, so it is accurate to about 5 seconds. If the clocks disagree enough to make it negative, `startup_s` and `full_s` are null. Opening the shells is not measured. There is no serial baseline, so these figures cannot support a speed-up claim, including 10x.
+The `live` worker and the final check print three figures. `startup_s` runs from the first worker starting to `PLAN` being posted. `plan_to_live_s` runs from `PLAN` to `LIVE`. `full_s` is their sum. Startup compares worker clocks with GitHub's, so it is accurate to about 5 seconds. If the clocks disagree enough to make it negative, `startup_s` and `full_s` are null. Opening the shells is not measured. There is no serial baseline, so these figures cannot support a speed-up claim, including 10x.
 
 ## Limits
 
