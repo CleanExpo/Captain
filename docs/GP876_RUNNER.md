@@ -1,0 +1,56 @@
+# GP876 cloud runner
+
+Four cloud shells that are already open check the same CARSI build and leave receipts on private issue 1. The run passes only when `LIVE` passes and no receipt says `HOLD`. A pass covers seven public pages at that moment. It does not approve a release.
+
+```mermaid
+flowchart LR
+ R[Four READY receipts] --> P[PLAN] --> G[GOAL]
+ G --> A[PATH: planner and membership]
+ G --> C[COURSES: five courses]
+ A --> L[LIVE: rechecks all seven pages]
+ C --> L
+```
+
+## Try it offline
+
+`python3 -B scripts/gp876_runner.py` runs four simulated workers on made-up pages. It opens no connection. Its timings are simulated.
+
+## Run it live
+
+This reads carsi.com.au and posts comments, so get the owner's go-ahead first. Open four shells yourself, each on the same Captain commit with `carsi.com.au` allowed and `gh` working. Choose a run ID that has never been used and the full production revision. Start one role in each shell:
+
+```
+python3 -B scripts/gp876_runner.py worker --role plan    --run GP876-R4 --sha <revision> --live-report
+python3 -B scripts/gp876_runner.py worker --role path    --run GP876-R4 --sha <revision> --live-report
+python3 -B scripts/gp876_runner.py worker --role courses --run GP876-R4 --sha <revision> --live-report
+python3 -B scripts/gp876_runner.py worker --role live    --run GP876-R4 --sha <revision> --live-report
+```
+
+Without `--live-report` a worker prints what it would do and sends nothing. The session URL comes from the shell. Pass `--session` only where the shell does not provide it. `--timeout` (default 900 seconds) limits the whole worker and `--poll` (default 5) sets the gap between reads. Exit 0 is a pass and exit 1 is a HOLD.
+
+After a HOLD, fix the cause and use a new run ID. A stopped worker cannot resume. Do not start other comments with the run ID, because the runner treats them as damaged receipts.
+
+## What causes a HOLD
+
+| Area | Cause |
+|---|---|
+| Receipts | Missing, duplicate, edited, removed, reordered, stale, malformed or by another author |
+| Identity | Wrong run, revision, criteria, role or session, or two roles sharing a session |
+| Order | Wrong predecessor IDs, or evidence gathered before its gate was posted |
+| Production | Not healthy production at the exact revision, before or after the pages |
+| Pages | Any status except 200, a redirect, a timeout, or a heading, link or price that differs from the visible markup |
+| Transport | Three failed reads in a row, or a receipt that cannot be confirmed |
+
+Site requests get one attempt. A failed post is retried up to three times, and the worker looks for its earlier receipt before each retry.
+
+## Timing
+
+The `live` worker prints three figures. `startup_s` runs from the first worker starting to `PLAN` being posted. `plan_to_live_s` runs from `PLAN` to `LIVE`. `full_s` is their sum. Opening the shells is not measured. There is no serial baseline, so these figures cannot support a speed-up claim, including 10x.
+
+## Limits
+
+- Expected headings, link and prices come from the GP876-R3 receipts. They are not an approved price list. Update `PAGES` in the script when they change.
+- The health field names also come from those receipts. A different shape is a HOLD.
+- Pages are read as server HTML. Elements hidden by a CSS class still count as visible. No browser, checkout or enrolment is tested.
+- A course page passes if it shows the expected price anywhere visible. Every amount seen is kept in the receipt for review.
+- All shells post through one GitHub account, so a receipt's session is a claim, not proof. The runner catches mistakes, not a dishonest holder of that account.

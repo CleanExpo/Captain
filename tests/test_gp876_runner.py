@@ -1,0 +1,605 @@
+import contextlib
+import copy
+import io
+import json
+import subprocess
+import threading
+import unittest
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
+
+from scripts import gp876_runner as gp
+
+SHA = "a" * 40
+RUN = "GP876-SIM"
+SESSION = gp.SESSION_URL + "session_TESTONLY1"
+COURSE = next(iter(gp.COURSES))
+
+
+def results(run):
+    return {role: result["result"] for role, result in run.items()}
+
+
+ALL_PASS = dict.fromkeys(gp.WORKERS, "PASS")
+
+
+class FourWorkers(unittest.TestCase):
+    """End to end, in real threads, with no network."""
+
+    def setUp(self):
+        for target in ("socket.create_connection", "subprocess.run"):
+            patch = mock.patch(target, side_effect=AssertionError("went online"))
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.clock = gp.FastClock()
+        self.board = gp.MemoryIssue(self.clock)
+
+    def simulate(self, **kwargs):
+        return gp.simulate(self.board, clock=self.clock, **kwargs)
+
+    def titles(self):
+        return [c["body"].split("\n")[0] for c in self.board.comments]
+
+    def test_pass_in_order(self):
+        run = self.simulate()
+        self.assertEqual(results(run), ALL_PASS, run)
+        stages = [t.removeprefix(RUN + " ").removesuffix(" PASS") for t in self.titles()]
+        self.assertEqual(set(stages[:4]), set(gp.READY.values()))
+        self.assertEqual(stages[4:6], ["PLAN", "GOAL"])
+        self.assertEqual(set(stages[6:8]), {"PATH", "COURSES"})
+        self.assertEqual(stages[8:], ["LIVE"])
+        live = gp.parse(self.board.comments[-1]["body"])
+        self.assertEqual(set(live["evidence"]["pages"]), set(gp.PAGES))
+        sessions = {gp.parse(c["body"])["session"] for c in self.board.comments}
+        self.assertEqual(len(sessions), 4)
+
+    def test_timing_is_split(self):
+        timing = self.simulate()["live"]["timing"]
+        self.assertAlmostEqual(
+            timing["startup_s"] + timing["plan_to_live_s"], timing["full_s"], 2
+        )
+        self.assertEqual(set(timing["worker_ready_s"]), set(gp.WORKERS))
+        self.assertIn("no speed-up is claimed", timing["note"])
+
+    def test_path_and_courses_overlap(self):
+        both = threading.Barrier(2, timeout=5)
+
+        class Meet(gp.SyntheticSite):
+            def get(self, path):
+                if path in ("/pathway", COURSE):
+                    both.wait()
+                return super().get(path)
+
+        site = Meet(SHA)
+        run = self.simulate(sites={"path": site, "courses": site})
+        self.assertEqual(results(run), ALL_PASS, run)
+
+    def test_wrong_price_stops_live(self):
+        class Dearer(gp.SyntheticSite):
+            def get(self, path):
+                return super().get(path).replace("29 AUD", "39 AUD")
+
+        run = self.simulate(sites={"courses": Dearer(SHA)})
+        self.assertEqual(run["courses"]["result"], "HOLD")
+        self.assertIn("$29 AUD", run["courses"]["reason"])
+        self.assertEqual(run["live"]["result"], "HOLD")
+        self.assertEqual(sum(t.endswith("HOLD") for t in self.titles()), 1)
+
+    def test_live_rechecks_for_itself(self):
+        class Gone(gp.SyntheticSite):
+            def get(self, path):
+                if path == COURSE:
+                    raise gp.Hold("page gone")
+                return super().get(path)
+
+        run = self.simulate(sites={"live": Gone(SHA)})
+        self.assertEqual(results(run), {**ALL_PASS, "live": "HOLD"})
+
+    def test_build_changes_during_check(self):
+        class Moves(gp.SyntheticSite):
+            def get(self, path):
+                if path == "/pathway":
+                    self.sha = "b" * 40
+                return super().get(path)
+
+        run = self.simulate(sites={"path": Moves(SHA)})
+        self.assertEqual(run["path"]["stage"], "PATH")
+        self.assertIn("health was", run["path"]["reason"])
+        self.assertEqual(run["live"]["result"], "HOLD")
+
+    def flaky(self, method, failures, after=False):
+        """Fail the first calls, either before or after they take effect."""
+        real, count, lock = getattr(self.board, method), [failures], threading.Lock()
+
+        def call(*args):
+            with lock:
+                count[0] -= 1
+                fail = count[0] >= 0
+            if fail and not after:
+                raise gp.TransportError("injected")
+            value = real(*args)
+            if fail:
+                raise gp.TransportError("injected")
+            return value
+
+        return mock.patch.object(self.board, method, call)
+
+    def test_lost_reply_is_not_posted_twice(self):
+        with self.flaky("post", 3, after=True):
+            run = self.simulate()
+        self.assertEqual(results(run), ALL_PASS, run)
+        self.assertEqual(len(self.board.comments), 9)
+
+    def test_failed_post_is_retried(self):
+        with self.flaky("post", 1):
+            run = self.simulate()
+        self.assertEqual(results(run), ALL_PASS, run)
+        self.assertEqual(len(self.board.comments), 9)
+
+    def test_failed_read_is_retried(self):
+        with self.flaky("list", 2):
+            self.assertEqual(results(self.simulate()), ALL_PASS)
+
+    def test_dead_transport_holds(self):
+        for method in ("post", "list"):
+            with self.subTest(method), self.flaky(method, 10**6):
+                run = self.simulate(timeout=15)
+                self.assertEqual(set(results(run).values()), {"HOLD"}, run)
+        self.assertEqual(self.board.comments, [])
+
+    def test_unconfirmed_receipt_holds(self):
+        real = self.board.post
+        drop = lambda body: None if " COURSES PASS" in body else real(body)
+        # READY COURSES must still arrive.
+        keep = lambda body: real(body) if "READY" in body[:20] else drop(body)
+        with mock.patch.object(self.board, "post", keep):
+            run = self.simulate(timeout=40)
+        self.assertIn("could not confirm", run["courses"]["reason"])
+        self.assertEqual(run["live"]["result"], "HOLD")
+
+    def test_reused_run_id_holds(self):
+        self.simulate()
+        run = self.simulate()
+        self.assertEqual(set(results(run).values()), {"HOLD"})
+
+    def worker(self, role="plan", **limits):
+        site = gp.SyntheticSite(SHA)
+        limits = {"timeout": 6, "poll": 2, **limits}
+        return gp.Worker(
+            role, RUN, SHA, SESSION, self.board, site, self.clock, **limits
+        )
+
+    def test_missing_worker_times_out(self):
+        result = self.worker().run()
+        self.assertEqual(result["result"], "HOLD")
+        self.assertIn("timed out waiting for READY", result["reason"])
+        self.assertTrue(result["hold_posted"])
+        self.assertEqual(self.titles(), [RUN + " READY PLAN PASS", RUN + " PLAN HOLD"])
+
+    def test_receipt_changed_after_reading(self):
+        self.simulate()
+        for change in ("edit", "delete"):
+            with self.subTest(change):
+                saved = copy.deepcopy(self.board.comments)
+                worker = self.worker()
+                worker.snapshot()
+                if change == "edit":
+                    self.board.comments[-1]["body"] = "gone"
+                else:
+                    self.board.comments.pop()
+                with self.assertRaisesRegex(gp.Hold, "changed or removed"):
+                    worker.snapshot()
+                self.board.comments[:] = saved
+
+
+class Receipts(unittest.TestCase):
+    """Each fault is injected into one otherwise valid finished run."""
+
+    @classmethod
+    def setUpClass(cls):
+        clock = gp.FastClock()
+        board = gp.MemoryIssue(clock)
+        assert results(gp.simulate(board, clock=clock)) == ALL_PASS
+        cls.good, cls.now = board.comments, clock.time()
+
+    def setUp(self):
+        self.comments = copy.deepcopy(self.good)
+
+    def check(self, now=None):
+        return gp.check_run(self.comments, RUN, SHA, now or self.now)
+
+    def comment(self, stage):
+        title = f"{RUN} {stage} PASS\n"
+        return next(c for c in self.comments if c["body"].startswith(title))
+
+    def change(self, stage, **fields):
+        comment = self.comment(stage)
+        comment["body"] = gp.render({**gp.parse(comment["body"]), **fields})
+
+    def holds(self, reason, now=None):
+        with self.assertRaisesRegex(gp.Hold, reason):
+            self.check(now)
+
+    def test_good_run(self):
+        self.assertEqual(set(self.check()), set(gp.NEEDS))
+
+    def test_other_comments_are_ignored(self):
+        self.comments.append({**self.comments[0], "id": 9999, "body": "GP876-R3 X"})
+        self.check()
+
+    def test_wrong_fields(self):
+        for stage in ("READY PATH", "PLAN", "COURSES", "LIVE"):
+            for field, value in {
+                "sha": "b" * 40,
+                "criteria": "0" * 64,
+                "role": "nobody",
+                "session": SESSION + "X" if stage != "READY PATH" else "",
+                "predecessors": {"PLAN": 1},
+                "status": "MAYBE",
+                "evidence": {"health": [], "pages": {}},
+            }.items():
+                with self.subTest(stage=stage, field=field):
+                    self.setUp()
+                    self.change(stage, **{field: value})
+                    self.holds("COURSES|PLAN|LIVE|READY PATH|malformed")
+
+    def test_wrong_run_inside_body(self):
+        comment = self.comment("PLAN")
+        comment["body"] = comment["body"].replace(f'"run": "{RUN}"', '"run": "GP876-X"')
+        self.holds("malformed")
+
+    def test_shared_session(self):
+        first = gp.parse(self.comments[0]["body"])["session"]
+        second = gp.parse(self.comments[1]["body"])["stage"]
+        self.change(second, session=first)
+        self.holds("own session")
+
+    def test_missing(self):
+        for stage in ("READY LIVE", "PLAN", "GOAL", "PATH", "COURSES"):
+            with self.subTest(stage):
+                self.setUp()
+                self.comments.remove(self.comment(stage))
+                self.holds("came before " + stage)
+
+    def test_duplicate(self):
+        self.comments.append({**self.comment("GOAL"), "id": 9999})
+        self.holds("GOAL is duplicated")
+
+    def test_edited(self):
+        self.comment("GOAL")["updated_at"] = "2099-01-01T00:00:00Z"
+        self.holds("was edited")
+
+    def test_wrong_author(self):
+        self.comment("GOAL")["author"] = "someone"
+        self.holds("wrong author")
+
+    def test_reordered(self):
+        plan, goal = self.comment("PLAN"), self.comment("GOAL")
+        plan["id"], goal["id"] = goal["id"], plan["id"]
+        self.holds("GOAL comment .* came before PLAN")
+
+    def test_stale_run(self):
+        self.holds("stale", now=self.now + gp.MAX_AGE + 60)
+
+    def test_future_run(self):
+        self.holds("future", now=self.now - 600)
+
+    def test_stale_evidence(self):
+        old = gp.iso(self.now - gp.MAX_POST_DELAY - 60)
+        self.change("READY PLAN", started=old, finished=old)
+        self.holds("stale evidence")
+
+    def test_evidence_gathered_before_gate(self):
+        self.change("GOAL", started=gp.iso(self.now - 100))
+        self.holds("started before PLAN")
+
+    def test_hold_wins(self):
+        body = gp.render({**gp.parse(self.comment("LIVE")["body"]), "status": "HOLD"})
+        self.comments.append({**self.comment("LIVE"), "id": 9999, "body": body})
+        self.holds("LIVE reported HOLD")
+
+    def test_wrong_page_evidence(self):
+        evidence = gp.parse(self.comment("COURSES")["body"])["evidence"]
+        evidence["pages"][COURSE]["price"] = "$39 AUD"
+        self.change("COURSES", evidence=evidence)
+        self.holds("matching page evidence")
+
+    def test_free_text_and_extra_text(self):
+        for body in (RUN + " PLAN PASS\n\nlooks fine", None):
+            with self.subTest(body):
+                self.setUp()
+                comment = self.comment("PLAN")
+                comment["body"] = body or comment["body"] + "\nextra"
+                self.holds("malformed")
+
+    def test_repeated_footer_and_crlf_are_harmless(self):
+        comment = self.comment("PLAN")
+        comment["body"] = (comment["body"] + gp.FOOTER).replace("\n", "\r\n")
+        self.check()
+
+
+class Markup(unittest.TestCase):
+    def page(self, body, path=COURSE):
+        heading = gp.PAGES[path]["heading"]
+        return gp.read_page(path, f"<body><h1>{heading}</h1>{body}</body>")
+
+    def test_split_price_is_read(self):
+        for body in (
+            "$<!-- -->29<!-- --> AUD",
+            "$<b>29</b> <small>AUD</small>",
+            "<div>$29</div><div>AUD</div>",
+            "<svg><path d='x'/></svg>$29&nbsp;AUD",
+        ):
+            with self.subTest(body):
+                self.assertEqual(self.page(body)["price"], "$29 AUD")
+
+    def test_competing_price_is_recorded(self):
+        seen = self.page("$29 AUD or $1,795.00 / year")
+        self.assertEqual(seen["amounts"], ["$1,795.00", "$29"])
+
+    def test_price_must_be_visible_and_exact(self):
+        for body in (
+            "",
+            "$290 AUD",
+            "$29.50 AUD",
+            "$2,929 AUD",
+            "$29",
+            "<script>$29 AUD</script>",
+            "<!-- $29 AUD -->",
+            '<meta content="$29 AUD">',
+            "<template>$29 AUD</template>",
+            "<del>$29 AUD</del>",
+            "<div hidden><p>$29 AUD</p></div>",
+            "<div hidden/>$29 AUD",
+            '<p aria-hidden="true">$29 AUD</p>',
+            '<p style="display: none">$29 AUD</p>',
+        ):
+            with self.subTest(body), self.assertRaises(gp.Hold):
+                self.page(body)
+
+    def test_heading(self):
+        want = gp.PAGES[COURSE]["heading"]
+        for html in (
+            f"<title>{want}</title>$29 AUD",
+            f"<h2>{want}</h2>$29 AUD",
+            f"<h1>{want} II</h1>$29 AUD",
+            f"<h1 hidden>{want}</h1>$29 AUD",
+            f"<h1>{want}</h1><h1>Other</h1>$29 AUD",
+        ):
+            with self.subTest(html), self.assertRaisesRegex(gp.Hold, "h1 was"):
+                gp.read_page(COURSE, html)
+
+    def test_link(self):
+        self.page('<a href="/membership/enrol">Join</a>', "/pathway")
+        for body in (
+            '<a href="/membership">Join</a>',
+            '<a href="https://example.com/membership/enrol">Join</a>',
+            '<a href="/membership/enrol" hidden>Join</a>',
+            '<a href="/membership/enrol"></a>',
+        ):
+            with self.subTest(body), self.assertRaises(gp.Hold):
+                self.page(body, "/pathway")
+
+    def test_health(self):
+        good = {**gp.healthy(SHA), "build": {"commit": SHA}}
+        for change in (
+            {"status": "degraded"},
+            {"environment": "preview"},
+            {"build": {"commit": "b" * 40}},
+            {"build": None},
+        ):
+            site = mock.Mock(get=lambda path: json.dumps({**good, **change}))
+            with self.subTest(change), self.assertRaises(gp.Hold):
+                gp.read_health(site, SHA)
+        site = mock.Mock(get=lambda path: json.dumps(good))
+        self.assertEqual(gp.read_health(site, SHA), gp.healthy(SHA))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.requests.append((self.path, dict(self.headers)))
+        code, body, length = self.server.reply
+        self.send_response(code)
+        self.send_header("Location", "/membership/enrol")
+        self.send_header("Set-Cookie", "a=b")
+        self.send_header("Content-Length", str(length or len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class SiteClient(unittest.TestCase):
+    """The real client against a server on this machine only."""
+
+    def setUp(self):
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.server.requests = []
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        local = f"http://127.0.0.1:{self.server.server_port}"
+        opener = urllib.request.build_opener(
+            gp.NoRedirect, urllib.request.ProxyHandler({})
+        )
+
+        class Local:
+            def open(self, request, timeout):
+                request.full_url = request.full_url.replace(gp.SITE, local)
+                return opener.open(request, timeout=timeout)
+
+        self.site = gp.Site(Local())
+
+    def test_ok_and_anonymous(self):
+        self.server.reply = (200, "caf\u00e9".encode(), None)
+        for _ in range(2):
+            self.assertEqual(self.site.get("/pathway"), "caf\u00e9")
+        for _, headers in self.server.requests:
+            self.assertFalse({"Cookie", "Authorization"} & set(headers))
+
+    def test_redirects_and_errors_hold(self):
+        for code in (301, 302, 307, 308, 404, 429, 500, 204):
+            with self.subTest(code):
+                self.server.reply = (code, b"", None)
+                self.server.requests.clear()
+                with self.assertRaisesRegex(gp.Hold, f"HTTP {code}"):
+                    self.site.get("/pathway")
+                self.assertEqual(len(self.server.requests), 1)
+
+    def test_short_body_holds(self):
+        self.server.reply = (200, b"half", 100)
+        with self.assertRaisesRegex(gp.Hold, "cut short"):
+            self.site.get("/pathway")
+
+    def test_large_body_holds(self):
+        self.server.reply = (200, b"x" * 100, None)
+        with mock.patch.object(gp, "MAX_BYTES", 10):
+            with self.assertRaisesRegex(gp.Hold, "too large"):
+                self.site.get("/pathway")
+
+    def test_timeout_holds(self):
+        slow = gp.Site(mock.Mock(open=mock.Mock(side_effect=TimeoutError)))
+        with self.assertRaisesRegex(gp.Hold, "TimeoutError"):
+            slow.get("/pathway")
+
+    def test_only_listed_paths(self):
+        for path in ("/", "/checkout", "//example.com", "/pathway?x=1", "@example.com"):
+            with self.subTest(path), self.assertRaisesRegex(gp.Hold, "fixed list"):
+                self.site.get(path)
+        self.assertEqual(self.server.requests, [])
+
+    def test_default_client_never_redirects(self):
+        handlers = [
+            h
+            for h in gp.Site().opener.handlers
+            if isinstance(h, urllib.request.HTTPRedirectHandler)
+        ]
+        self.assertEqual([type(h) for h in handlers], [gp.NoRedirect])
+        self.assertTrue(gp.SITE.startswith("https://"))
+
+
+class GitHub(unittest.TestCase):
+    def issue(self, *replies):
+        self.calls = []
+        replies = iter(replies)
+
+        def run(args, **kwargs):
+            self.calls.append((args, kwargs))
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            if isinstance(reply, str):
+                return subprocess.CompletedProcess(args, 1, "", reply)
+            return subprocess.CompletedProcess(args, 0, json.dumps(reply), "")
+
+        return gp.GitHubIssue(run)
+
+    def raw(self, number):
+        stamp = "2026-12-27T00:00:00Z"
+        return {
+            "id": number,
+            "user": {"login": gp.AUTHOR},
+            "created_at": stamp,
+            "updated_at": stamp,
+            "body": "x",
+        }
+
+    def test_reads_every_page(self):
+        issue = self.issue([self.raw(i) for i in range(100)], [self.raw(100)])
+        self.assertEqual(len(issue.list()), 101)
+        self.assertIn("page=2", self.calls[1][0][-1])
+
+    def test_body_goes_through_stdin(self):
+        body = "$(touch x); `id` \" ' \n--method DELETE"
+        self.issue({"id": 1}).post(body)
+        args, kwargs = self.calls[0]
+        self.assertEqual(
+            args, ["gh", "api", "--method", "POST", gp.COMMENTS, "--input", "-"]
+        )
+        self.assertEqual(json.loads(kwargs["input"]), {"body": body})
+        self.assertNotIn("shell", kwargs)
+
+    def test_failures_are_retryable_and_hide_output(self):
+        for reply in (
+            "secret detail (HTTP 502)",
+            "secret detail",
+            subprocess.TimeoutExpired("gh", 1),
+            FileNotFoundError(),
+            [{"id": 1}],
+        ):
+            with self.subTest(reply), self.assertRaises(gp.TransportError) as caught:
+                self.issue(reply).list()
+            self.assertNotIn("secret", str(caught.exception))
+
+    def test_public_or_unreadable_repository_holds(self):
+        self.issue({"private": True}).preflight()
+        for reply in ({"private": False}, {}, [], "HTTP 404"):
+            with self.subTest(reply), self.assertRaises(gp.Hold):
+                self.issue(reply).preflight()
+
+
+class CommandLine(unittest.TestCase):
+    ARGS = ["worker", "--role", "plan", "--run", "GP876-T1", "--sha", SHA]
+
+    def main(self, *args, env=None):
+        out = io.StringIO()
+        online = AssertionError("went online")
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(io.StringIO()),
+            mock.patch("subprocess.run", side_effect=online),
+            mock.patch("socket.create_connection", side_effect=online),
+        ):
+            code = gp.main(args, env or {})
+        return code, json.loads(out.getvalue())
+
+    def test_default_is_simulation(self):
+        code, output = self.main()
+        self.assertEqual((code, output["mode"][:10]), (0, "simulation"))
+
+    def test_worker_is_offline_without_opt_in(self):
+        code, output = self.main(*self.ARGS, "--session", SESSION)
+        self.assertEqual((code, output["mode"]), (0, "offline preview, nothing sent"))
+
+    def test_session_comes_from_shell(self):
+        env = {"CLAUDE_CODE_REMOTE_SESSION_ID": "cse_TESTONLY1"}
+        self.assertEqual(self.main(*self.ARGS, env=env)[1]["session"], SESSION)
+        with self.assertRaises(SystemExit):
+            self.main(*self.ARGS, "--session", SESSION + "X", env=env)
+
+    def test_bad_input_is_refused(self):
+        for extra in (
+            [],
+            ["--session", "https://example.com/session_TESTONLY1"],
+            ["--session", SESSION, "--sha", "main"],
+            ["--session", SESSION, "--run", "GP876-T1; id"],
+            ["--session", SESSION, "--run", "GP876-T1\n"],
+            ["--session", SESSION, "--timeout", "99999"],
+            ["--session", SESSION, "--poll", "0"],
+            ["--session", SESSION, "--role", "admin"],
+        ):
+            with self.subTest(extra), self.assertRaises(SystemExit):
+                self.main(*self.ARGS, *extra)
+
+    def test_live_worker_uses_injected_edges(self):
+        clock = gp.FastClock()
+        board = gp.MemoryIssue(clock)
+        board.preflight = lambda: None
+        out = io.StringIO()
+        with (
+            mock.patch.object(gp, "GitHubIssue", return_value=board),
+            mock.patch.object(gp, "Site", return_value=gp.SyntheticSite("b" * 40)),
+            contextlib.redirect_stdout(out),
+        ):
+            code = gp.main([*self.ARGS, "--session", SESSION, "--live-report"], {})
+        result = json.loads(out.getvalue())
+        self.assertEqual((code, result["result"]), (1, "HOLD"))
+        self.assertIn("health was", result["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main()
