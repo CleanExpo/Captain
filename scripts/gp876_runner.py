@@ -81,6 +81,10 @@ NEEDS = {
     "COURSES": ["PLAN", "GOAL"],
     "LIVE": ["PLAN", "GOAL", "PATH", "COURSES"],
 }
+FIELDS = set(
+    "run stage status role sha session criteria predecessors "
+    "started finished evidence".split()
+)
 STAGE_PAGES = {"PATH": PATH, "COURSES": COURSES, "LIVE": PAGES}
 
 HTTP_TIMEOUT = 15  # seconds for each socket wait, and for the body in total
@@ -176,11 +180,13 @@ class Visible(HTMLParser):
         "area base br col embed hr img input link meta source track wbr".split()
     )
     SKIP = set("head script style template noscript del s strike".split())
+    CLEAR = re.compile(r"(?:^|;)opacity:(?:0+(?:\.0*)?|\.0+)%?(?:!important)?(?:;|$)")
     INLINE = set("a abbr b bdi em i mark small span strong sub sup time u wbr".split())
 
     def __init__(self, html):
         super().__init__()
         self.stack = []  # (tag, hidden)
+        self.summaries = []  # depths of closed details still owed a visible summary
         self.text, self.h1, self.links = "", [], []
         self.feed(html)
         self.close()
@@ -189,18 +195,28 @@ class Visible(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         style = re.sub(r"\s", "", attrs.get("style") or "").lower()
+        depth = len(self.stack)
+        inherited = depth > 0 and self.stack[-1][1]
+        if tag == "summary" and depth in self.summaries:
+            self.summaries.remove(depth)
+            inherited = False
         hidden = (
-            (bool(self.stack) and self.stack[-1][1])
+            inherited
             or tag in self.SKIP
             or "hidden" in attrs
             or (attrs.get("aria-hidden") or "").lower() == "true"
             or "display:none" in style
             or "visibility:hidden" in style
+            or bool(self.CLEAR.search(style))
             or (tag == "dialog" and "open" not in attrs)
         )
         self.add("" if tag in self.INLINE else "\n")
         if tag in self.VOID:
             return
+        if tag == "details" and "open" not in attrs:
+            if not hidden:
+                self.summaries.append(depth + 1)
+            hidden = True
         self.stack.append((tag, hidden))
         if not hidden and tag == "h1":
             self.h1.append("")
@@ -218,6 +234,7 @@ class Visible(HTMLParser):
         for i in range(len(self.stack) - 1, -1, -1):
             if self.stack[i][0] == tag:
                 del self.stack[i:]
+                self.summaries = [depth for depth in self.summaries if depth <= i]
                 return
 
     def handle_data(self, data):
@@ -342,20 +359,52 @@ def parse(body):
     return receipt
 
 
-MARKS = r"[\s*_`~:#>.,()\[\]\u2013\u2014-]*"  # Markdown and punctuation
+TOKEN = re.compile(r"[A-Za-z0-9-]+")
+SHORTCODE = re.compile(r":(?!hold:)[a-z0-9_+-]{1,40}:")  # such as :warning:
+STAGE_WORDS = {word for stage in NEEDS for word in stage.split()}
+
+
+def words(text):
+    """Split into words, ignoring Markdown, punctuation and emoji."""
+    return [w for w in (m.strip("-") for m in TOKEN.findall(text)) if w]
 
 
 def about_run(body, run):
     """Does the comment open with exactly this run ID, or declare it on HOLD?"""
-    opens = MARKS + re.escape(run) + r"(?![A-Za-z0-9-])"
-    return bool(re.match(opens, body)) or manual_hold(body, run)
+    first = next((line for line in body.splitlines() if line.strip()), "")
+    first = first.lstrip(" \t*_`~:#>.,()[]\u2013\u2014-")
+    opens = first.startswith(run) and not re.match(r"[A-Za-z0-9-]", first[len(run) :])
+    return opens or manual_hold(body, run)
 
 
 def manual_hold(body, run):
-    """True for a line such as GP876-R4: HOLD or **GP876-R4 LIVE HOLD**."""
-    stage = r"(?:READY\b" + MARKS + r")?(?:(?:PLAN|GOAL|PATH|COURSES|LIVE)\b)?"
-    line = MARKS + re.escape(run) + r"(?![A-Za-z0-9-])" + MARKS + stage + MARKS
-    return bool(re.search("^" + line + r"HOLD\b", body, re.M | re.I))
+    """True if any line puts exactly this run on HOLD. Reads each line once."""
+    return any(line_holds(line, run) for line in body.splitlines())
+
+
+def line_holds(line, run):
+    found = [word.upper() for word in words(SHORTCODE.sub(" ", line))]
+    if run not in found or "HOLD" not in found:
+        return False
+    # Skip a list number, date, tick box, "Update" or stage before the statement.
+    start = 0
+    while found[start] in STAGE_WORDS | {"UPDATE", "X"} or re.fullmatch(
+        r"[0-9-]+", found[start]
+    ):
+        start += 1
+    statement = [word for word in found[start : start + 4] if word not in STAGE_WORDS]
+    if statement[:2] in ([run, "HOLD"], ["HOLD", run]):
+        return True
+    # In a table row the run and HOLD may sit in separate cells.
+    if not line.lstrip().startswith("|"):
+        return False
+    if any(word.startswith("GP876-") and word != run for word in found):
+        return False
+    cells = [[word.upper() for word in words(cell)] for cell in line.split("|")]
+    return [run] in cells and any(
+        [word for word in cell if word not in STAGE_WORDS] == ["HOLD"]
+        for cell in cells
+    )
 
 
 def check_run(comments, run, sha, now):
@@ -391,6 +440,8 @@ def check_run(comments, run, sha, now):
 def check_receipt(comment, receipt, found, run, sha, now):
     stage, role = receipt["stage"], receipt["role"]
     label = f"{stage} comment {comment['id']}"
+    if set(receipt) != FIELDS or set(receipt["evidence"]) != {"health", "pages"}:
+        raise Hold(f"{label} has unknown or missing fields")
     expected = {"run": run, "sha": sha, "criteria": CRITERIA, "status": "PASS"}
     for field, value in expected.items():
         if receipt[field] != value:
@@ -432,7 +483,7 @@ def check_receipt(comment, receipt, found, run, sha, now):
     if evidence["health"] != [healthy(sha)] * (2 if pages else 1):
         raise Hold(f"{label} lacks matching health evidence")
     seen = {
-        path: {k: v for k, v in page.items() if k != "amounts"}
+        path: {k: v for k, v in page.items() if k != "amounts" or "price" not in page}
         for path, page in evidence["pages"].items()
     }
     if seen != {path: {"status": 200, **page} for path, page in pages.items()}:
@@ -591,6 +642,8 @@ class Worker:
     def publish(self, receipt):
         """Post exactly once, then only read. A receipt never seen is a HOLD."""
         stage = receipt["stage"]
+        if stage in self.read():
+            raise Hold(f"{stage} already exists. Use a new run ID")
         if self.clock.time() >= self.deadline:
             raise Hold("timed out")
         try:

@@ -37,7 +37,7 @@ python3 -B scripts/gp876_runner.py --verify-run GP876-R4 --sha <revision>
 
 It rereads issue 1 and never posts or contacts carsi.com.au. It needs all nine receipts, unedited and in order, with no duplicate or HOLD. Run it within 30 minutes of the first `READY` receipt, or the run is stale. `FINAL PASS` describes issue 1 at that moment. Check again if a worker was still running or anything else was posted.
 
-To stop a run by hand, comment `GP876-R4: HOLD` or `**GP876-R4 LIVE HOLD**` on issue 1. The run ID must match exactly, so a HOLD for `GP876-R40` or `GP876-R4-B` does not affect `GP876-R4`.
+To stop a run by hand, comment `GP876-R4: HOLD`, `**GP876-R4 LIVE HOLD**`, `HOLD GP876-R4` or `Update: GP876-R4: HOLD` on issue 1. The line may start with a list marker, number or emoji, or be a table row with the run and `HOLD` in their own cells. Put it on one line and keep other words out of the way. `Please HOLD GP876-R4` is not recognised. A HOLD cannot be lifted, so use a new run ID. The run ID must match exactly, so a HOLD for `GP876-R40` or `GP876-R4-B` does not affect `GP876-R4`.
 
 After a HOLD, fix the cause and use a new run ID. A stopped worker cannot resume. Do not start other comments with the run ID, because the runner treats them as damaged receipts.
 
@@ -46,7 +46,7 @@ After a HOLD, fix the cause and use a new run ID. A stopped worker cannot resume
 | Area | Cause |
 |---|---|
 | Receipts | Missing, duplicate, edited, removed, reordered, stale, malformed or by another author |
-| Identity | Wrong run, revision, criteria, role or session, or two roles sharing a session |
+| Identity | Wrong run, revision, criteria, role or session, an unknown field, or two roles sharing a session |
 | Order | Wrong predecessor IDs, or evidence gathered before its gate was posted |
 | Production | Not healthy production at the exact revision, before or after the pages |
 | Pages | Any status except 200, a redirect, a timeout, a heading, link or price that differs from the visible markup, or another visible amount that conflicts |
@@ -67,6 +67,6 @@ The `live` worker and the final check print three figures. `startup_s` runs from
 
 - Expected headings, link and prices come from the GP876-R3 receipts. They are not an approved price list. Update `PAGES` in the script when they change.
 - The health field names also come from those receipts. A different shape is a HOLD.
-- Pages are read as server HTML. Elements hidden by a CSS class still count as visible. No browser, checkout or enrolment is tested.
+- Pages are read as server HTML. Closed `<details>` bodies and inline `opacity:0` count as hidden, so a price that fades in from `opacity:0` is a HOLD. Elements hidden by a CSS class still count as visible. No browser, checkout or enrolment is tested.
 - A course page may show its own price and the `$795` yearly membership option (`/yr` or `/year`). Any other visible dollar amount is a HOLD, so a new related-course price or discount would stop the run. Every amount seen is kept in the receipt.
 - All shells post through one GitHub account, so a receipt's session is a claim, not proof. The runner catches mistakes, not a dishonest holder of that account.

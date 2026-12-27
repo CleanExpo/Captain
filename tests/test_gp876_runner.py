@@ -4,6 +4,7 @@ import io
 import json
 import subprocess
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -227,6 +228,22 @@ class FourWorkers(unittest.TestCase):
         self.assertEqual(set(results(run).values()), {"HOLD"})
         self.assertEqual(len(self.board.comments), 1)
 
+    def test_existing_stage_is_never_posted_again(self):
+        self.simulate()
+        before = self.board.list()
+        first = next(c for c in before if c["body"].startswith(RUN + " PLAN "))
+        worker = self.worker()
+        worker.start = self.clock.time()
+        worker.deadline = worker.start + 60
+        worker.session = gp.parse(first["body"])["session"]
+        worker.site = mock.Mock(get=mock.Mock(side_effect=AssertionError("fetched")))
+        with self.assertRaisesRegex(gp.Hold, "PLAN already exists"):
+            worker.step("PLAN")
+        # Straight to publish, as when the stage appears during the page checks.
+        with self.assertRaisesRegex(gp.Hold, "PLAN already exists"):
+            worker.publish(gp.parse(first["body"]))
+        self.assertEqual(self.board.list(), before)
+
     def test_missing_worker_times_out(self):
         result = self.worker().run()
         self.assertEqual(result["result"], "HOLD")
@@ -401,6 +418,22 @@ class Receipts(unittest.TestCase):
             f"{RUN} \u2014 hold",
             f"\n> {RUN} READY PATH HOLD",
             f"Update from the owner\n\n- **{RUN}: HOLD**",
+            f"HOLD {RUN}",
+            f"**HOLD: {RUN}**",
+            f"HOLD LIVE {RUN}",
+            f"Update: {RUN}: HOLD",
+            f"1. {RUN}: HOLD",
+            f"2) HOLD {RUN}",
+            f"* {RUN} LIVE HOLD",
+            f"- [ ] {RUN}: HOLD",
+            f"\U0001f6d1 {RUN}: HOLD",
+            f"\u26a0\ufe0f **{RUN} LIVE HOLD**",
+            f":octagonal_sign: {RUN}: HOLD",
+            f"| {RUN} | HOLD |",
+            f"| Run | Stage | Result |\n|---|---|---|\n| `{RUN}` | LIVE | **HOLD** |",
+            f"| 1 | {RUN} | price differs | LIVE HOLD |",
+            f"| HOLD | {RUN} |",
+            f"{RUN} | LIVE | HOLD",
         ):
             with self.subTest(body):
                 self.setUp()
@@ -415,11 +448,60 @@ class Receipts(unittest.TestCase):
             "GP876-R3 HOLD",
             f"X{RUN}: HOLD",
             f"GP876-R3: HOLD, unlike {RUN}",
+            f"GP876-R3: HOLD. {RUN}: PASS",
+            f"HOLD {RUN}2",
+            f"HOLD GP876-R3, not {RUN}",
+            f"Update: {RUN}-B: HOLD",
+            f"No {RUN} HOLD was posted",
+            f"Notes on {RUN}. Please HOLD the door",
+            f"HOLD\n\n{RUN} is mentioned later",
+            f"| GP876-R3 | HOLD |\n| {RUN} | PASS |",
+            f"| {RUN} | PASS | GP876-R3 | HOLD |",
+            f"| {RUN} | no HOLD seen |",
         ):
             with self.subTest(body):
                 self.setUp()
                 self.comments.append({**self.comments[0], "id": 9999, "body": body})
                 self.check()
+
+    def test_long_comments_are_read_quickly(self):
+        size = 60_000  # close to GitHub's comment limit
+        for body in (
+            RUN + " " * size + "x",
+            RUN + "\n" * size + "x",
+            " " * size + "x",
+            f"{RUN} LIVE" + " *" * (size // 2) + "x",
+            f"{RUN} " * (size // len(RUN)),
+            "|" * size,
+            "-" * size,
+            ":" * size,
+            ":a" * (size // 2),
+        ):
+            with self.subTest(body[:20]):
+                began = time.perf_counter()
+                gp.about_run(body, RUN)
+                gp.manual_hold(body, RUN)
+                self.assertLess(time.perf_counter() - began, 0.5)
+
+    def test_unknown_fields(self):
+        for stage in ("READY PATH", "GOAL", "LIVE"):
+            evidence = gp.parse(self.comment(stage)["body"])["evidence"]
+            for change in (
+                {"approved": True},
+                {"evidence": {**evidence, "note": "x"}},
+            ):
+                with self.subTest(stage=stage, change=list(change)):
+                    self.setUp()
+                    self.change(stage, **change)
+                    self.holds("unknown or missing fields")
+        for page in ("/pathway", COURSE):
+            with self.subTest(page):
+                self.setUp()
+                evidence = gp.parse(self.comment("LIVE")["body"])["evidence"]
+                extra = "amounts" if page == "/pathway" else "note"
+                evidence["pages"][page][extra] = []
+                self.change("LIVE", evidence=evidence)
+                self.holds("matching page evidence")
 
     def test_unreadable_comment_for_this_run(self):
         for body in (f"{RUN}: all good", f"**{RUN} LIVE PASS**"):
@@ -601,6 +683,32 @@ class Markup(unittest.TestCase):
         ):
             with self.subTest(body), self.assertRaises(gp.Hold):
                 self.page(body)
+
+    def test_details_and_opacity(self):
+        for body in (
+            "<details><summary>Price</summary>$29 AUD</details>",
+            "<details><summary>Price</summary><p>$29 AUD</p></details>",
+            "<details><p>$29 AUD</p></details>",
+            "<details><summary>A</summary><summary>$29 AUD</summary></details>",
+            "<details><details open>$29 AUD</details></details>",
+            "<div hidden><details><summary>$29 AUD</summary></details></div>",
+            '<p style="opacity:0">$29 AUD</p>',
+            '<p style="color: red; OPACITY : 0.0 !important;"><b>$29 AUD</b></p>',
+            '<p style="opacity:0%">$29 AUD</p>',
+            '<p style="opacity:.0">$29 AUD</p>',
+        ):
+            with self.subTest(body), self.assertRaisesRegex(gp.Hold, "visibly show"):
+                self.page(body)
+        for body in (
+            "<details open><summary>Price</summary><p>$29 AUD</p></details>",
+            "<details><summary>$29 AUD</summary>More</details>",
+            "<details><summary>Price</summary>$99 AUD</details>$29 AUD",
+            '<p style="opacity:0.5">$29 AUD</p>',
+            '<p style="opacity:1">$29 AUD</p>',
+            '<p style="opacity:0">$99 AUD</p>$29 AUD',
+        ):
+            with self.subTest(body):
+                self.assertEqual(self.page(body)["amounts"], ["$29"])
 
     def test_heading(self):
         want = gp.PAGES[COURSE]["heading"]
