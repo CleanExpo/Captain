@@ -31,7 +31,12 @@ def scan(root, paths):
             counts["over20k_chars"] += 1
         if "—" in s:
             counts["em_dash"] += 1
-        if re.search(r"claude-(?:opus|sonnet)-[45]-(?:[0-5])\b|gpt-6\.[012]-astra", s):
+        if re.search(
+            r"claude-(?:opus|sonnet)-(?:4-\d+|5-[0-5])\b"
+            r"|claude-fable-5-[01]\b"
+            r"|gpt-6(?:\.[012])?-astra",
+            s,
+        ):
             counts["older_model_mentions"] += 1
         if re.search(r"firecrawl", s, re.I):
             counts["firecrawl_mentions"] += 1
