@@ -14,6 +14,14 @@ MODELS = {
     "gemini-4-neon": "google",
 }
 STEPS = "ci regression claude_review codex_review merge deploy journey observation linear".split()
+MIN_OBSERVATION = 30  # minutes
+
+
+def session_id(value):
+    """Return a comparable ID, or None. Claude shows one session as cse_ or session_."""
+    if type(value) != str or not re.fullmatch("[A-Za-z0-9_-]{8,}", value):
+        return None
+    return re.sub("^(cse|session)_", "", value.lower())
 
 
 def gaps(d):
@@ -26,6 +34,9 @@ def gaps(d):
     family = MODELS.get(str(d.get("builder")))
     if not family:
         issues.append("unknown builder")
+    sessions = [session_id(d.get("builder_session"))]
+    if not sessions[0]:
+        issues.append("builder session")
     seen = set()
     for key in STEPS:
         a = d.get(key)
@@ -54,8 +65,18 @@ def gaps(d):
             expected = "anthropic" if key == "claude_review" else "openai"
             if MODELS.get(str(a.get("model"))) != expected:
                 issues.append(key + " model")
+            sessions.append(session_id(a.get("session")))
+            if not sessions[-1]:
+                issues.append(key + " session")
+        if key == "observation":
+            minutes = a.get("minutes")
+            if type(minutes) != int or minutes < MIN_OBSERVATION:
+                issues.append("observation minutes")
         if key in ("deploy", "journey") and a.get("environment") != "production":
             issues.append(key + " environment")
+    known = [s for s in sessions if s]
+    if len(set(known)) != len(known):
+        issues.append("reused session")
     return issues
 
 
