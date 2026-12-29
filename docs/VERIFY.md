@@ -12,4 +12,4 @@
 
 **Quick exercise.** A green build is on B. The video shows A. A Cursor reviewer ran Claude on Claude’s patch. Hold B. Obtain a separate Codex review, repeat the journey on B and verify the next scheduled cycle if relevant. Move another authorised ticket forward.
 
-**For the operator.** Run the [project skill](../.claude/skills/verify/SKILL.md). The record format is in [the test fixture](../tests/test_check.py). Replace fixture values with original evidence. Run `python3 -B scripts/check.py < record.json`. An exit of zero means inspect originals. Never feed this result into a release authorisation.
+**For the operator.** Run the [project skill](../.claude/skills/verify/SKILL.md). The record format is in [the test fixture](../tests/test_check.py). Replace fixture values with original evidence. Give `builder_session` and each review's `session` as plain IDs, not links. All three must differ. Give `observation.minutes` as a whole number of at least 30. These are claims, so check them against the originals. Run `python3 -B scripts/check.py < record.json`. An exit of zero means inspect originals. Never feed this result into a release authorisation.
